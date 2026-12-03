@@ -2,15 +2,16 @@
 
 [![CI/CD Pipeline](https://github.com/XaviMontero/f-sri/actions/workflows/ci.yml/badge.svg)](https://github.com/XaviMontero/f-sri/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/XaviMontero/f-sri/actions)
-[![Coverage](https://img.shields.io/badge/coverage-35%25-yellow.svg)](https://github.com/XaviMontero/f-sri)
+[![Coverage](https://img.shields.io/badge/coverage-88%25-brightgreen.svg)](https://github.com/XaviMontero/f-sri)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://choosealicense.com/licenses/mit/)
-[![Node.js](https://img.shields.io/badge/Node.js-18+-green.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-20.19+-green.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![MongoDB](https://img.shields.io/badge/MongoDB-6.0+-green.svg)](https://www.mongodb.com/)
 [![Express](https://img.shields.io/badge/Express-4.18+-lightgrey.svg)](https://expressjs.com/)
 [![Version](https://img.shields.io/github/v/release/XaviMontero/f-sri.svg)](https://github.com/XaviMontero/f-sri/releases)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Ecuador SRI](https://img.shields.io/badge/Ecuador-SRI%20Compatible-success.svg)](https://www.sri.gob.ec/)
+[![firmaec.js on npm](https://img.shields.io/npm/v/firmaec.js.svg?label=firmaec.js&logo=npm)](https://www.npmjs.com/package/firmaec.js)
 
 
 **Sistema de Facturación Electrónica** es un sistema libre y de código abierto diseñado específicamente para Ecuador, con integración completa al SRI (Servicio de Rentas Internas).
@@ -30,26 +31,136 @@
 
 ```mermaid
 graph LR
-    A[Crear Factura] --> B[Generar XML]
-    B --> C[Firmar Digitalmente]
-    C --> D[Enviar al SRI]
-    D --> E{Estado SRI}
-    E -->|RECIBIDA| F[Generar PDF Automáticamente]
-    E -->|DEVUELTA| G[Log de Errores]
-    F --> H[PDF Disponible para Descarga]
+    A[Crear Factura] --> B[Calcular totales + XML 1.1.0]
+    B --> C[Firma XAdES-BES<br/>firmaec.js]
+    C --> D[Recepción SRI]
+    D -->|DEVUELTA| G[Mensajes del SRI]
+    D -->|RECIBIDA| E[Autorización SRI<br/>con reintentos]
+    E -->|AUTORIZADO| F[RIDE PDF + XML autorizado]
+    E -->|NO AUTORIZADO| G
 ```
 
 ### 🔄 Proceso Detallado
 
-1. **📝 Creación**: Se envía la factura via `/api/v1/invoice/complete`
-2. **📄 XML**: Se genera el XML según normativa del SRI
-3. **🔐 Firma**: Se firma digitalmente con el certificado almacenado (base64)
-4. **📤 Envío**: Se envía al SRI (ambiente pruebas o producción)
-5. **✅ Confirmación**: Si SRI responde `"RECIBIDA"`, se ejecuta automáticamente:
-   - **📄 Generación de PDF** con formato oficial
-   - **☁️ Almacenamiento** en el proveedor configurado (Cloudinary por defecto)
-   - **📊 Log de éxito**: `✅ FACTURA RECIBIDA POR SRI - ID: [id], Clave: [clave], Secuencial: [seq]`
-6. **📥 Disponibilidad**: PDF disponible via API con URL pública del proveedor
+1. **📝 Creación**: `POST /api/v1/invoice/complete` (con `?esperar=true` responde cuando el SRI autoriza).
+2. **🧮 Totales**: el servidor calcula subtotales, IVA por tarifa (15% vigente, 0%, 5%, exento…) y total a partir de
+   las líneas. Si el cliente envía `totalSinImpuestos`/`importeTotal` y no coinciden, la factura se rechaza con 400.
+3. **📄 XML**: esquema `factura` 1.1.0 (pagos, hasta 6 decimales en cantidad/precio).
+4. **🔐 Firma**: XAdES-BES enveloped sobre `#comprobante` con [firmaec.js](https://github.com/XaviMontero/firmaec.js)
+   (port a Node de la librería oficial FirmaEC). El `.p12` se usa en memoria, nunca se escribe a disco.
+5. **📤 Recepción** y **✅ Autorización**: el ambiente (pruebas/producción) sale de `tipo_ambiente` de la empresa.
+   El envío es idempotente y reanudable (`POST /api/v1/invoice/{id}/enviar`).
+6. **📥 RIDE**: al quedar `AUTORIZADO` se genera el PDF (con código de barras de la clave) y se guarda en el proveedor configurado.
+
+### 🏛️ Arquitectura
+
+```
+src/
+├── domain/            # Reglas del SRI sin dependencias: AccessKey, Invoice, InvoiceLine, totales, catálogos
+├── application/
+│   ├── ports/         # Interfaces: DocumentSigner, SriGateway, repositorios, RidePublisher
+│   └── use-cases/     # IssueInvoice (emitir) · SubmitInvoiceToSri (firmar → recepción → autorización)
+├── infrastructure/    # Adaptadores: firmaec.js, SOAP del SRI, XML, Mongo, RIDE
+├── modules/           # Nota de crédito, nota de débito, guía de remisión, retención (un módulo cada uno)
+├── http/              # Mapeo del payload, errores de dominio → HTTP, tenant, router genérico de comprobantes
+├── routes/            # Express
+└── container.ts       # Composition root (único lugar que conoce las implementaciones)
+```
+
+## ✍️ Firma electrónica: firmaec.js
+
+La firma XAdES-BES la hace [**firmaec.js**](https://www.npmjs.com/package/firmaec.js), port a Node.js de la librería
+oficial FirmaEC. También firma **PDF (PAdES)** con firma visible y sello de tiempo, todo sin Java. Se puede usar sola
+en cualquier proyecto Node:
+
+```bash
+npm install firmaec.js
+```
+
+```ts
+import { firmarXml } from 'firmaec.js';
+
+const xmlFirmado = await firmarXml(xmlComprobante, fs.readFileSync('firma.p12'), process.env.P12_PASSWORD!);
+```
+
+## 🧾 Todos los comprobantes electrónicos del SRI
+
+| Comprobante | codDoc | Endpoint | Body |
+|---|---|---|---|
+| Factura | 01 | `POST /api/v1/invoice/complete` | `{ "factura": {...} }` |
+| Nota de crédito | 04 | `POST /api/v1/credit-note/complete` | `{ "nota_credito": {...} }` |
+| Nota de débito | 05 | `POST /api/v1/debit-note/complete` | `{ "nota_debito": {...} }` |
+| Guía de remisión | 06 | `POST /api/v1/delivery-note/complete` | `{ "guia_remision": {...} }` |
+| Retención (ATS 2.0.0) | 07 | `POST /api/v1/withholding/complete` | `{ "retencion": {...} }` |
+
+Todos comparten el mismo flujo y endpoints: `?esperar=true`, `/{id}/enviar`, `/{id}/estado`, `/{id}/xml`,
+`GET|POST /{id}/pdf` (RIDE), listado y borrado de borradores, siempre acotados a la empresa del token.
+Los cinco fueron **AUTORIZADOS en el ambiente de pruebas del SRI** con un certificado real. Ejemplos de cada body en Swagger (`/docs`).
+
+Las notas de crédito/débito, guía de remisión y retención son obra de **@gustavdz** (#21, #23, #25, #27),
+integradas sobre la arquitectura por capas: cada comprobante es un módulo en `src/modules/<comprobante>/`
+(dominio, caso de uso, XML, persistencia, RIDE y rutas) que reutiliza el pipeline común de firma y autorización.
+
+Si la empresa ya emitió comprobantes en otro sistema, declara el último secuencial por tipo en
+`ultimos_secuenciales` (p. ej. `{ "04": 120 }`) para evitar el error 45 "SECUENCIAL REGISTRADO".
+
+## 🆕 Novedades: firma XAdES-BES y autorización SRI (octubre 2026)
+
+Validado end to end en el **ambiente de pruebas del SRI** con un certificado real (Security Data):
+facturas firmadas, recibidas y **AUTORIZADAS**, con su RIDE generado.
+
+### Firma y SRI
+- **Firma XAdES-BES** con [firmaec.js](https://github.com/XaviMontero/firmaec.js) (port a Node de la librería oficial
+  FirmaEC). La firma anterior era XMLDSig genérico, que el SRI no acepta.
+- El `.p12` se usa **en memoria**: ya no se escribe la clave privada en `/tmp` ni se prueban contraseñas "comunes".
+- **Autorización**: antes solo se enviaba a recepción y `RECIBIDA` se trataba como final. Ahora se consulta
+  `AutorizacionComprobantesOffline` con reintentos y se guardan número, fecha y XML autorizado.
+- Envío **idempotente y reanudable**: `POST /api/v1/invoice/{id}/enviar` retoma desde el último paso
+  (claves ya registradas en el SRI — mensajes 43/70 — se tratan como recibidas).
+- El endpoint del SRI sale del `tipo_ambiente` de la empresa (antes una variable global podía no coincidir con el XML).
+
+### Cálculo y XML
+- Esquema `factura` **1.1.0** con `pagos`, hasta 6 decimales en cantidad y precio.
+- **IVA 15%** vigente y catálogo completo de tarifas (0, 5, 12, 13, 14, 15, exento, no objeto). Antes estaba fijo en 12%
+  y el IVA del encabezado ignoraba la cantidad.
+- **Totales calculados en el servidor** a partir de las líneas (descuentos, agrupación por tarifa, propina). Si el cliente
+  envía totales que no coinciden → 400, sin consumir secuencial.
+- Validaciones del SRI: consumidor final (9999999999999, máximo USD 50), cédula/RUC, suma de pagos, máximo 15 campos adicionales.
+- **Secuenciales atómicos** por establecimiento/punto de emisión (antes dos facturas simultáneas podían repetir número).
+  Si vienes de otro sistema, registra la empresa con `ultimo_secuencial` (el último número ya emitido) para evitar el
+  error 45 "SECUENCIAL REGISTRADO" del SRI; se puede subir luego con `PUT /api/v1/issuing-company/{id}`.
+- **.p12 con varias claves**: se firma con el certificado que tiene uso `digitalSignature`, no con la primera clave del archivo.
+- Consumidor final y compradores ad-hoc sin necesidad de registrarlos como cliente; líneas sin producto si traen descripción y precio.
+
+### Nuevos endpoints
+- `POST /api/v1/invoice/complete?esperar=true` — responde cuando el SRI autoriza o rechaza.
+- `POST /api/v1/invoice/{id}/enviar`, `GET /api/v1/invoice/{id}/estado`, `GET /api/v1/invoice/{id}/xml`.
+- `POST /api/v1/invoice-pdf/regenerate/{id}` ahora regenera el RIDE de verdad (antes era un stub).
+- Con almacenamiento local, el servidor sirve los PDFs en `/pdfs`.
+- Búsquedas por clave lógica (idea de #19): `GET /api/v1/product/code/{codigo}`, `GET /api/v1/client/docid/{identificacion}`,
+  `GET /api/v1/identification-type/code/{codigo}`.
+
+### RIDE
+- Código de barras Code128 de la clave de acceso, subtotales por tarifa, formas de pago e información adicional reales.
+- Todo el contenido se escapa (antes un nombre con HTML se inyectaba en el PDF).
+
+### Seguridad
+- Facturas, PDFs y empresa emisora **acotados a la empresa del token** (antes cualquier usuario veía y modificaba datos ajenos).
+- El certificado y su contraseña **nunca** salen por la API (`tiene_certificado: true` en su lugar).
+- Eliminado `certificatePath` en `PUT /issuing-company`, que permitía leer archivos arbitrarios del servidor.
+- Una factura **AUTORIZADA no se puede eliminar** (409); `PUT /invoice/{id}` y `POST /invoice` crudo se retiraron.
+
+### Arquitectura y calidad
+- Capas DDD/hexagonal (ver Arquitectura) con composition root en `src/container.ts`.
+- Tests de **Jest a Vitest** (firmaec.js es ESM): **612 tests** de dominio, casos de uso, adaptadores (firma verificada
+  criptográficamente, SOAP del SRI) e integración HTTP con Mongo en memoria. Cobertura ≥ 80% exigida en CI.
+- CI en Node 22/24 · `scripts/e2e-sri-pruebas.sh` para probar contra el SRI real.
+
+### ⚠️ Cambios incompatibles
+- `PUT /api/v1/invoice/{id}` y `POST /api/v1/invoice` (sin `/complete`) ya no existen.
+- Rutas de PDFs: `/invoice-pdf/invoice/{id}`, `/invoice-pdf/access-key/{clave}`, `/invoice-pdf/download/{clave}`.
+- `SRI_ENVIRONMENT` ya no se usa: el ambiente lo define cada empresa.
+- Requiere Node ≥ 20.19 y `ENCRYPTION_KEY`/`JWT_SECRET` definidos al arrancar.
 
 ## 🛠️ Tecnologías
 
@@ -57,25 +168,26 @@ graph LR
 - **Base de Datos**: MongoDB + Mongoose
 - **Autenticación**: JWT + bcrypt
 - **Documentación**: Swagger/OpenAPI 3.0
-- **Testing**: Jest + Supertest
-- **Firma Digital**: node-forge
+- **Testing**: Vitest + Supertest + mongodb-memory-server
+- **Firma Digital**: firmaec.js (XAdES-BES)
 - **PDF**: Puppeteer
 - **Almacenamiento**: Cloudinary (por defecto) / Local
 
 ## 📦 Instalación Rápida
 
 ```bash
-# Clonar el repositorio
+# Clonar el repositorio (requiere Node ≥ 20.19 y MongoDB; `docker compose up -d` levanta uno)
 git clone https://github.com/XaviMontero/f-sri.git
-cd sistema-facturacion-electronica
+cd f-sri
 
-# Instalar dependencias
+# Instalar dependencias (descarga también el Chrome que usa el RIDE)
 npm install
 
 # Configurar variables de entorno
 cp .env.example .env
-# Editar .env con tus configuraciones
-# Nota: Necesitarás una cuenta de Cloudinary (gratuita) para almacenar PDFs
+# Obligatorias: MONGO_URI, JWT_SECRET, MASTER_REGISTRATION_KEY y
+# ENCRYPTION_KEY (genérala con: openssl rand -hex 32).
+# Los PDFs se guardan en local por defecto; Cloudinary es opcional.
 
 # Ejecutar en desarrollo
 npm run dev
@@ -102,10 +214,8 @@ MASTER_REGISTRATION_KEY=clave_maestra_super_secreta
 PORT=3000
 NODE_ENV=development
 
-# SRI Ecuador - URLs de servicios web
-SRI_ENVIRONMENT=1  # 1=Pruebas, 2=Producción
-SRI_RECEPCION_URL_PRUEBAS=https://celcer.sri.gob.ec/comprobantes-electronicos-ws/RecepcionComprobantesOffline?wsdl
-SRI_RECEPCION_URL_PRODUCCION=https://cel.sri.gob.ec/comprobantes-electronicos-ws/RecepcionComprobantesOffline?wsdl
+# SRI Ecuador: el ambiente sale de `tipo_ambiente` de cada empresa (1=Pruebas, 2=Producción).
+# Los endpoints oficiales vienen por defecto; ver .env.example para sobreescribirlos.
 
 # Almacenamiento de PDFs (cloudinary o local)
 PDF_STORAGE_PROVIDER=cloudinary  # Por defecto: cloudinary
@@ -123,9 +233,6 @@ El certificado digital (archivo .p12) debe ser convertido a **base64** y enviado
 ```bash
 # Convertir certificado .p12 a base64 (Linux/Mac)
 base64 -i certificado.p12 -o certificado_base64.txt
-
-# Convertir certificado sin saltos de linea (recomendado)
-base64 -w 0 certificado.p12 > certificado.txt
 
 # O en PowerShell (Windows)
 [Convert]::ToBase64String([IO.File]::ReadAllBytes("certificado.p12"))
@@ -180,15 +287,18 @@ POST /register          # Registro de usuario y empresa
 POST /auth             # Autenticación
 GET  /status           # Estado del sistema
 
-# Facturación
-POST /api/v1/invoice/complete    # Crear y procesar factura
-GET  /api/v1/invoice            # Listar facturas
+# Facturación (todas acotadas a la empresa del token)
+POST /api/v1/invoice/complete[?esperar=true]  # Emitir: firma, envía y (opcional) espera la autorización
+POST /api/v1/invoice/{id}/enviar              # Reintentar firma/envío/autorización
+GET  /api/v1/invoice/{id}/estado              # Estado SRI, número y fecha de autorización, mensajes
+GET  /api/v1/invoice/{id}/xml                 # XML autorizado
+GET  /api/v1/invoice                          # Listar facturas
 
 # PDFs (Generación Automática)
 GET  /api/v1/invoice-pdf                    # Listar todos los PDFs
-GET  /api/v1/invoice-pdf/factura/{id}       # PDF por ID de factura
-GET  /api/v1/invoice-pdf/{id}/download      # Descargar PDF
-GET  /api/v1/invoice-pdf/clave/{claveAcceso} # PDF por clave de acceso
+GET  /api/v1/invoice-pdf/invoice/{id}            # PDF por ID de factura
+GET  /api/v1/invoice-pdf/download/{claveAcceso}  # Descargar PDF
+GET  /api/v1/invoice-pdf/access-key/{claveAcceso} # PDF por clave de acceso
 POST /api/v1/invoice-pdf/regenerate/{id}    # Regenerar PDF
 
 # Gestión
@@ -199,30 +309,44 @@ GET  /api/v1/product           # Productos
 
 ### 📄 Gestión de PDFs
 
-Los PDFs se generan **automáticamente** cuando el SRI confirma la recepción (`estado: "RECIBIDA"`) y se almacenan en el proveedor configurado (Cloudinary por defecto). No requiere intervención manual.
+Los PDFs se generan **automáticamente** cuando el SRI autoriza la factura (`estado: "AUTORIZADO"`) y se almacenan en el proveedor configurado (Cloudinary por defecto). No requiere intervención manual.
 
 ```bash
 # Verificar si una factura tiene PDF generado
 curl -H "Authorization: Bearer $TOKEN" \
-  http://localhost:3000/api/v1/invoice-pdf/factura/64f8a1b2c3d4e5f6a7b8c9d2
+  http://localhost:3000/api/v1/invoice-pdf/invoice/64f8a1b2c3d4e5f6a7b8c9d2
 
 # Descargar PDF de factura
 curl -H "Authorization: Bearer $TOKEN" \
-  http://localhost:3000/api/v1/invoice-pdf/64f8a1b2c3d4e5f6a7b8c9d8/download \
+  http://localhost:3000/api/v1/invoice-pdf/download/$CLAVE_ACCESO \
   -o factura.pdf
 ```
 
 ## 🧪 Testing
 
 ```bash
-# Ejecutar todos los tests
-npm test
-
-# Tests en modo watch
-npm run test:watch
-
-# Coverage
+npm test                  # unitarios + integración (Mongo en memoria, firma real con un .p12 generado)
+npm run test:unit
+npm run test:integration
 npm run test:coverage
+```
+
+### E2E contra el ambiente de pruebas del SRI
+
+Con el servidor levantado y la base vacía, autoriza una factura real de punta a punta
+(registro con tu `.p12` → producto → factura → firma → recepción → autorización → RIDE):
+
+```bash
+P12=/ruta/firma.p12 P12_PASSWORD='***' RUC=0999999999001 RAZON_SOCIAL='MI EMPRESA' \
+MASTER_REGISTRATION_KEY=... API=http://localhost:3000 npm run e2e:sri
+```
+
+Si el RUC ya emitió comprobantes en la serie 001-001, agrega `ULTIMO_SECUENCIAL=<último número>`.
+
+Cada comprobante adicional tiene su E2E opt-in con Vitest (se omite sin las variables):
+
+```bash
+SRI_E2E_P12=/ruta/firma.p12 SRI_E2E_PASSWORD='***' npx vitest run test/e2e
 ```
 
 ## 🚀 Despliegue
@@ -278,6 +402,9 @@ CMD ["npm", "start"]
 ## 📄 Licencia
 
 Este proyecto está bajo la Licencia MIT. Ver [LICENSE](LICENSE) para más detalles.
+
+La firma electrónica usa [firmaec.js](https://www.npmjs.com/package/firmaec.js) (dependencia de npm), distribuida bajo
+**AGPL-3.0-or-later** por derivar de la librería FirmaEC; sus términos aplican a ese componente.
 
 ## 🆘 Soporte
 
